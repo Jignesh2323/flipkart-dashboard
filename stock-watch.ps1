@@ -33,6 +33,17 @@ foreach ($a in Import-Csv (Join-Path $root 'accounts.csv')) {
         foreach ($s in $bt) {
             $L = $res.$s; if (-not $L -or $L.listing_status -ne 'ACTIVE') { continue }   # archived/inactive listings are skipped
             $q = ($L.locations | Measure-Object inventory -Sum).Sum
+            if ($q -lt $Min) {
+                # 21 Dec: batch API sometimes returns empty/0 inventory for listings that have stock -> re-check one by one before alerting
+                # one good reading with stock wins; count as low only if all 3 tries agree
+                $qs = @(); foreach ($try in 1..3) {
+                    Start-Sleep -Milliseconds 700
+                    try { $one = (Invoke-RestMethod -Headers $h -Uri "$api/sellers/listings/v3/$([Uri]::EscapeDataString($s))").available.$s
+                          if ($one -and @($one.locations | Where-Object { $_.status }).Count) { $qs += ($one.locations | Measure-Object inventory -Sum).Sum } } catch { }
+                    if (@($qs | Where-Object { $_ -ge $Min }).Count) { break }
+                }
+                $q = if ($qs.Count -eq 0) { $Min } else { ($qs | Measure-Object -Maximum).Maximum }
+            }
             if ($q -lt $Min) { $low["$acc | $s"] = [int]$q }
             $b0 = if ($base) { $base.$acc.$s } else { $null }; $now = [double]$L.price.selling_price
             if ($b0 -and $now -gt [double]$b0 * 1.06) { $over += @{ acc = $acc; sku = $s; base = [double]$b0; now = $now } }
