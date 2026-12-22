@@ -1,8 +1,9 @@
 // Cloud backup of the daily label run (label-run.ps1) for when the PC is off (user, 19/29 Oct).
 // pg_cron calls this once per account a few minutes after each slot: POST ?slot=10-15|11-45|01-45&acc=AVEDIA
 // with header x-key = fk_cfg.cron_key. Does nothing on Sunday / holidays or when the PC already started that
-// slot (label_mark src 'pc'). Otherwise same steps as the PC: RTD due PACKED orders, label all APPROVED
-// orders, crop to the 3x5 label, save to Drive (Apps Script) as <ACC>-cloud-HHMM.pdf, then RTD.
+// account's slot cleanly (label_mark src 'pc', slot '10-15|ARKZO|<labels>'); 22 Dec: before, the PC's mere start
+// blocked the cloud, so nobody helped when the PC then failed. Otherwise same steps as the PC: RTD due PACKED orders, label all APPROVED
+// orders, crop to the 3x5 label, save to Drive (Apps Script) as <ACC>.pdf like the PC, then RTD.
 import { PDFDocument, StandardFonts, rgb } from "npm:pdf-lib@1.17.1";
 // SKUs the listings API cannot look up ('/' in the SKU gives 404): GST rate from the HSN fix sheets
 const TAX: Record<string, number> = { "PVD-APG-B/W/Purple": 18, "PVD-APG-G/W/Pink": 18 };
@@ -40,22 +41,37 @@ Deno.serve(async (req) => {
 async function run(slot: string, acc: string, log: (m: string) => void) {
   const now = ist(), day = istDay(now);
   if (now.getUTCDay() === 0 || HOLIDAYS.includes(day)) return;
-  if ((await db(`label_mark?day=eq.${day}&slot=eq.${slot}&src=eq.pc&select=day`)).length) return; // PC did this slot
+  const pc = await pcMarks(day);
+  if (pc.done[slot]?.[acc] !== undefined) return; // PC finished this account cleanly
+  // PC has started the slot but not finished this account: give it time (it retries 5 min), then take over
+  const grace = (slot === "01-45" ? 6 : 12) * 60e3;
+  if (pc.start[slot] && Date.now() - pc.start[slot] < grace) return;
+  // the Drive endpoint replaces a file of the same name, so every save needs a free name: ACC.pdf, ACC-2.pdf ... ;
+  // when the PC also worked on this slot it may own those names, so the cloud uses ACC-cloud.pdf, ACC-cloud-2.pdf ...
+  // each name is written to label_log BEFORE the upload, so a crash later can never lead to the same name again
+  const fname = async (kind: string) => {
+    const since = encodeURIComponent(new Date(`${day}T00:00:00+05:30`).toISOString());
+    const n = (await db(`label_log?at=gte.${since}&slot=eq.${slot}&acc=eq.${acc}&msg=like.${encodeURIComponent(`FILE ${acc}${kind || "."}*`)}&select=id`)).length + 1;
+    const name = `${acc}${kind}${pc.start[slot] ? "-cloud" : ""}${n > 1 ? `-${n}` : ""}.pdf`;
+    await db("label_log", { method: "POST", body: JSON.stringify([{ slot, acc, msg: `FILE ${acc}${kind || "."} ${name}` }]) });
+    return name;
+  };
   await db("label_mark", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates" }, body: JSON.stringify({ day, slot, src: "cloud" }) });
   const c = (await db(`fk_cred?acc=eq.${acc}&select=app_id,app_secret`))[0];
   if (!c) throw "no credentials";
   const tk = await (await fetch(`${API}/oauth-service/oauth/token?grant_type=client_credentials&scope=Seller_Api`, { headers: { Authorization: "Basic " + btoa(`${c.app_id}:${c.app_secret}`) } })).json();
   const H = { Authorization: `Bearer ${tk.access_token}`, "Content-Type": "application/json" };
-  const get = async (p: string) => (await fetch(`${API}${p}`, { headers: H })).json();
-  const post = async (p: string, b: unknown) => (await fetch(`${API}${p}`, { method: "POST", headers: H, body: JSON.stringify(b) })).json();
+  // an HTTP error must stop the account (logged as ERROR), never look like "no orders" or "all labels ok"
+  const ok2 = async (r: Response) => { if (!r.ok) throw `HTTP ${r.status} ${(await r.text()).slice(0, 200)}`; return r; };
+  const get = async (p: string) => (await ok2(await fetch(`${API}${p}`, { headers: H }))).json();
+  const post = async (p: string, b: unknown) => (await ok2(await fetch(`${API}${p}`, { method: "POST", headers: H, body: JSON.stringify(b) }))).json();
   const filter = async (states: string[], extra = {}) => {
     let r = await post("/sellers/v3/shipments/filter", { filter: { type: "preDispatch", states, ...extra }, pagination: { pageSize: 20 } });
     const all = [...(r.shipments || [])];
     while (r.hasMore && r.nextPageUrl) { r = await get(`/sellers${r.nextPageUrl}`); all.push(...(r.shipments || [])); }
     return all;
   };
-  const labels = async (ids: string[]) => new Uint8Array(await (await fetch(`${API}/sellers/v3/shipments/${ids.join(",")}/labels`, { headers: { Authorization: H.Authorization } })).arrayBuffer());
-  const hhmm = `${String(now.getUTCHours()).padStart(2, "0")}${String(now.getUTCMinutes()).padStart(2, "0")}`;
+  const labels = async (ids: string[]) => new Uint8Array(await (await ok2(await fetch(`${API}/sellers/v3/shipments/${ids.join(",")}/labels`, { headers: { Authorization: H.Authorization } }))).arrayBuffer());
   const dueToday = (s: any) => !s.hold && istDay(new Date(new Date(s.dispatchAfterDate).getTime() + 5.5 * 3600e3)) <= day;
   const info = (s: any) => `${s.orderItems?.[0]?.orderId} ${s.orderItems?.[0]?.sku}`;
 
@@ -68,7 +84,9 @@ async function run(slot: string, acc: string, log: (m: string) => void) {
       let left = ss.slice(i, i + 20).map((s) => s.shipmentId);
       for (let k = 0; k < 4 && left.length; k++) {
         if (k) await sleep(8000);
-        const rr = await post("/sellers/v3/shipments/dispatch", { shipmentIds: left, locationId: loc });
+        let rr: any;
+        try { rr = await post("/sellers/v3/shipments/dispatch", { shipmentIds: left, locationId: loc }); }
+        catch (e) { if (k === 3) log(`${acc} RTD ERROR ${e}`); continue; } // e.g. HTTP 429: same ids again after the pause
         const busy: string[] = [];
         for (const x of rr.shipments || []) {
           if (x.status === "SUCCESS") done.push(x.shipmentId);
@@ -90,7 +108,7 @@ async function run(slot: string, acc: string, log: (m: string) => void) {
   if (packed.length) {
     const pdf = await labels(packed.map((s) => s.shipmentId));
     const done = await dispatch(packed);
-    if (done.length) { await save(acc, slot, day, `${acc}-RTD-cloud-${hhmm}.pdf`, [done.length < packed.length ? await labels(done) : pdf]); log(`${acc} : ${done.length} purane PACKED order RTD kiye`); }
+    if (done.length) { await save(acc, slot, day, await fname("-RTD"), [done.length < packed.length ? await labels(done) : pdf]); log(`${acc} : ${done.length} purane PACKED order RTD kiye`); }
   }
 
   // 2) all APPROVED orders
@@ -111,7 +129,11 @@ async function run(slot: string, acc: string, log: (m: string) => void) {
     taxC[sku] = rate; hsnRate[hsnOf[sku]] ??= rate;
   }
   const today = day;
-  const reqs = full.map((s) => {
+  // 0 dimensions (Flipkart 'Missing Package Details') makes the whole batch fail with 422: skip only that order
+  const zero = full.filter((s) => s.subShipments.some((ss: any) => { const d = ss.packages[0].dimensions; return !(+d.length > 0 && +d.breadth > 0 && +d.height > 0 && +d.weight > 0); }));
+  const zeroIds = zero.map((s) => s.shipmentId);
+  if (zero.length) log(`${acc} label FAIL: ${zero.map((s) => `${s.shipmentId} [${info(s)}]: FAILURE dimensions 0 (Missing Package Details)`).join(" | ")}`);
+  const reqs = full.filter((s) => !zeroIds.includes(s.shipmentId)).map((s) => {
     const qty = s.orderItems.reduce((a: number, x: any) => a + x.quantity, 0);
     const r: any = {
       shipmentId: s.shipmentId, locationId: s.locationId,
@@ -137,7 +159,7 @@ async function run(slot: string, acc: string, log: (m: string) => void) {
   }
   if (failed.length) log(`${acc} label FAIL: ${failed.join(" | ")}`);
   if (later.length) log(`${acc} : ${later.length} order abhi due nahi (agle slot me)`);
-  const ok = ids.filter((id) => !later.includes(id) && !failed.some((f) => f.startsWith(id)));
+  const ok = ids.filter((id) => !later.includes(id) && !zeroIds.includes(id) && !failed.some((f) => f.startsWith(id)));
   if (!ok.length) return;
   for (let t = 0; t < 9; t++) { // wait until PACKED, ~90 s (function time limit)
     await sleep(10000);
@@ -147,10 +169,20 @@ async function run(slot: string, acc: string, log: (m: string) => void) {
   }
   const pdfs: Uint8Array[] = [];
   for (let i = 0; i < ok.length; i += 25) pdfs.push(await labels(ok.slice(i, i + 25)));
-  await save(acc, slot, day, `${acc}-cloud-${hhmm}.pdf`, pdfs);
+  await save(acc, slot, day, await fname(""), pdfs);
   const rtd = full.filter((s) => ok.includes(s.shipmentId) && dueToday(s));
   const done = await dispatch(rtd);
   log(`DONE: ${acc} ${ok.length} labels, ${done.length} RTD${rtd.length < ok.length ? `, ${ok.length - rtd.length} RTD baad me` : ""}`);
+}
+
+// what the PC wrote for a day: slot start times, and per finished account the number of labels
+async function pcMarks(day: string) {
+  const start: Record<string, number> = {}, done: Record<string, Record<string, number>> = {};
+  for (const m of await db(`label_mark?day=eq.${day}&src=eq.pc&select=slot,at`)) {
+    const [slot, acc, n] = m.slot.split("|");
+    if (acc) (done[slot] ||= {})[acc] = Number(n) || 0; else start[slot] = new Date(m.at).getTime();
+  }
+  return { start, done };
 }
 
 // crop every A4 page to the 3x5 label and upload one PDF to Drive (Flipkart Labels/<dd-MM-yyyy>/<slot dir>/)
@@ -183,13 +215,13 @@ const ORDER = ["10-15", "11-45", "01-45"];
 async function summary(slot: string, again = false) {
   const now = ist(), day = istDay(now);
   const marks = (await db(`label_mark?day=eq.${day}&slot=eq.${slot}&select=src`)).map((m: any) => m.src);
-  if (marks.includes("pc") || !marks.includes("cloud")) return "skip: PC made it / cloud did not run";
+  if (!marks.includes("cloud")) return "skip: cloud did nothing in this slot";
   if (again && !marks.includes("sumfail")) return "skip: first summary was clean";
   const from = new Date(`${day}T00:00:00+05:30`).toISOString();
   const rows: any[] = await db(`label_log?at=gte.${from}&select=at,slot,acc,msg&order=id`);
-  const ci = ORDER.indexOf(slot);
+  const ci = ORDER.indexOf(slot), pc = await pcMarks(day);
   const R: Record<string, Record<string, number>> = {}, fails: Record<string, string[]> = {}, last: Record<string, string> = {};
-  for (const a of ACCS) { R[a] = {}; fails[a] = []; }
+  for (const a of ACCS) { R[a] = {}; fails[a] = []; for (const s of ORDER) if (pc.done[s]?.[a]) R[a][s] = pc.done[s][a]; } // labels the PC made
   for (const r of rows) {
     if (!R[r.acc] || ORDER.indexOf(r.slot) > ci) continue;
     let m = r.msg.match(/DONE: \w+ \d+ labels, (\d+) RTD/) || r.msg.match(/: (\d+) purane PACKED order RTD kiye/);
@@ -224,7 +256,7 @@ async function summary(slot: string, again = false) {
   const txt = (s: string, x: number, y: number, o: any = {}) => page.drawText(s.replace(/[^\x20-\x7E]/g, ""), { x, y, size: o.size || 11, font: o.bold ? fb : f, color: o.color || rgb(0, 0, 0), maxWidth: o.w });
   const grey = rgb(0.45, 0.45, 0.45), red = rgb(0.8, 0, 0), orange = rgb(0.9, 0.47, 0);
   const [y4, mo, d] = day.split("-");
-  txt(`Flipkart Labels  -  ${d}-${mo}-${y4}  -  ${slot.replace(/^0/, "")}  (CLOUD - PC band tha)`, 24, 725, { size: 15, bold: true });
+  txt(`Flipkart Labels  -  ${d}-${mo}-${y4}  -  ${slot.replace(/^0/, "")}  (CLOUD - ${pc.start[slot] ? "PC me error tha" : "PC band tha"})`, 24, 725, { size: 15, bold: true });
   txt(`Supabase se bana: ${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`, 24, 705, { color: grey, size: 10 });
   const cols: [string, number][] = [["Account", 24], ["10-15", 150], ["11-45", 220], ["1-45", 290], ["Failed", 360], ["Pending Handover", 440]];
   let y = 670; page.drawRectangle({ x: 16, y: y - 8, width: 608, height: 26, color: rgb(0.95, 0.95, 0.95) });
