@@ -44,7 +44,7 @@ async function run(slot: string, acc: string, log: (m: string) => void) {
   const pc = await pcMarks(day);
   if (pc.done[slot]?.[acc] !== undefined) return; // PC finished this account cleanly
   // PC has started the slot but not finished this account: give it time (it retries 5 min), then take over
-  const grace = (slot === "01-45" ? 6 : 12) * 60e3;
+  const grace = (slot === "10-15" ? 12 : 4) * 60e3; // 11:45 and 1:45 orders breach at 12:00 / 14:00: cloud comes at :50
   if (pc.start[slot] && Date.now() - pc.start[slot] < grace) return;
   // the Drive endpoint replaces a file of the same name, so every save needs a free name: ACC.pdf, ACC-2.pdf ... ;
   // when the PC also worked on this slot it may own those names, so the cloud uses ACC-cloud.pdf, ACC-cloud-2.pdf ...
