@@ -27,6 +27,7 @@ def rw(path, fn, default):
 
 inm = lambda d: d[:7] in months
 hubsales = {}
+hubitems = {}  # per payment date + SKU rows of the collected months (Item-wise Profit)
 for acc in ACCS:
     o, at = blob('settle_' + acc)
     if not o or isinstance(o, str):
@@ -44,6 +45,8 @@ for acc in ACCS:
     mm = [m[5:7] for m in months]
     rw(os.path.join(ROOT, 'settlements', 'charged', acc + '.json'),
        lambda old: [x for x in old if x[0][:2] not in mm] + [x for x in o['cr'] if x[0][:2] in mm], [])
+    if o.get('it'): hubitems[acc] = [x for x in o['it'] if inm(x[0])]
+    else: print(f'{acc}: item rows (it) blob me nahi - Item-wise Profit purana rahega')
     if acc in hub:
         agg = collections.OrderedDict()
         for d, sku, amt, _ in o['sl']:
@@ -58,3 +61,12 @@ if hubsales:
     cur.update(hubsales)
     open(hs, 'w', encoding='utf-8').write('window.FK_HUBSALES = ' + json.dumps(cur, separators=(',', ':'), ensure_ascii=False) + ';')
     print('hubsales.js:', {k: len(v) for k, v in hubsales.items()})
+
+if hubitems:
+    hi = os.path.join(ROOT, 'hubitems.js')
+    t = open(hi, encoding='utf-8-sig').read(); cur = json.loads(t[t.index('{'):].rstrip().rstrip(';'))
+    for a, rows in hubitems.items():
+        cur[a] = sorted([x for x in cur.get(a, []) if not inm(x[0])] + rows, key=lambda x: x[0])
+    with open(hi, 'w', encoding='utf-8') as f:
+        f.write('window.FK_HUBITEMS = ' + json.dumps(cur, separators=(',', ':'), ensure_ascii=False) + ';')
+    print('hubitems.js:', {k: len(v) for k, v in hubitems.items()})
